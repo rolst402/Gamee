@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Island Jumper</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;user-select:none;-webkit-user-select:none}
+html,body{width:100%;height:100%;overflow:hidden;background:#0f172a;touch-action:none;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+canvas{position:fixed;top:0;left:0;width:100vw;height:100vh;display:block}
+#sfx{position:fixed;top:14px;right:14px;z-index:9;background:rgba(15,23,42,.68);color:#f8fafc;border:1.5px solid rgba(248,250,252,.5);padding:7px 13px;font:600 13px sans-serif;border-radius:20px}
+#err{position:fixed;bottom:10px;left:10px;right:10px;z-index:20;color:#fca5a5;font:12px monospace;pointer-events:none}
+</style>
+</head>
+<body>
+<button id="sfx">SFX: ON</button>
+<div id="err"></div>
+<canvas id="c"></canvas>
+<script>
+window.onerror=function(m,u,l){document.getElementById("err").textContent="ERR L"+l+": "+m};
+
+const CFG={
+  h:720,dpr:2,pxRatio:.22,pw:54,ph:64,
+  grav:3600,jumpV:-1180,holdMult:.52,maxHold:.17,coyote:.09,buf:.11,
+  baseSpd:440,maxSpd:980,ramp:8,scoreRate:12,
+  islMin:200,islMax:350,longMin:640,longMax:980,longChance:.42,islH:88,
+  stepUp:-115,stepDn:135,minY:.36,maxY:.82,minGap:125,gapFac:.46,
+  birdChance:.85,bw:64,bh:54,birdPatrolSpd:130,birdHover:18
+};
+
+const Store={
+  m:{},
+  get(k){try{return localStorage.getItem(k)||"0"}catch(e){return this.m[k]||"0"}},
+  set(k,v){this.m[k]=String(v);try{localStorage.setItem(k,String(v))}catch(e){}}
+};
+
+const Snd={
+  ctx:null,off:false,
+  init(){try{if(!this.ctx)this.ctx=new(window.AudioContext||window.webkitAudioContext)();if(this.ctx.state==="suspended")this.ctx.resume()}catch(e){}},
+  play(f1,f2,d,t,v){if(this.off||!this.ctx)return;try{const n=this.ctx.currentTime,o=this.ctx.createOscillator(),g=this.ctx.createGain();o.type=t;o.frequency.setValueAtTime(f1,n);o.frequency.exponentialRampToValueAtTime(Math.max(20,f2),n+d);g.gain.setValueAtTime(v,n);g.gain.exponentialRampToValueAtTime(.001,n+d);o.connect(g);g.connect(this.ctx.destination);o.start(n);o.stop(n+d)}catch(e){}}
+};
+
+// =========================================================================
+// SPRITE LOADER + WHITE BACKGROUND KEYER & AUTO-CROPPER
+// =========================================================================
+const Sprites={bg:null,player:null,bird:null,island:null};
+
+function processSprite(img,keyWhite){
+  const w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;
+  if(!w||!h)return null;
+  const oc=document.createElement("canvas");
+  oc.width=w;oc.height=h;
+  const ox=oc.getContext("2d");
+  ox.drawImage(img,0,0);
+  if(!keyWhite)return oc;
+
+  try{
+    const id=ox.getImageData(0,0,w,h),d=id.data;
+    let minX=w,minY=h,maxX=0,maxY=0,found=false;
+    for(let y=0;y<h;y++){
+      for(let x=0;x<w;x++){
+        const i=(y*w+x)*4,r=d[i],g=d[i+1],b=d[i+2];
+        // Smooth edge feathering for near-white pixels
+        const whiteness=Math.min(r,g,b);
+        if(whiteness>242){
+          d[i+3]=0;
+        }else if(whiteness>222){
+          d[i+3]=Math.round(((242-whiteness)/20)*255);
+        }
+        if(d[i+3]>25){
+          if(x<minX)minX=x;if(x>maxX)maxX=x;
+          if(y<minY)minY=y;if(y>maxY)maxY=y;
+          found=true;
+        }
+      }
+    }
+    ox.putImageData(id,0,0);
+    if(!found)return oc;
+
+    // Crop tight to sprite bounds so hitboxes & feet align cleanly
+    const cw=maxX-minX+1,ch=maxY-minY+1;
+    const cc=document.createElement("canvas");
+    cc.width=cw;cc.height=ch;
+    cc.getContext("2d").drawImage(oc,minX,minY,cw,ch,0,0,cw,ch);
+    return cc;
+  }catch(e){
+    // Fallback if browser blocks getImageData on local content:// URI
+    return oc;
+  }
+}
+
+function loadAsset(src,keyName,keyWhite){
+  const img=new Image();
+  img.onload=()=>{Sprites[keyName]=processSprite(img,keyWhite)};
+  img.src=src;
+}
+loadAsset("bg.jpg","bg",false);
+loadAsset("player.jpg","player",true);
+loadAsset("bird.jpg","bird",true);
+loadAsset("island.jpg","island",true);
+
+// =========================================================================
+// CANVAS & GAME STATE
+// =========================================================================
+const cv=document.getElementById("c"),ctx=cv.getContext("2d"),sfxBtn=document.getElementById("sfx");
+let vw=400,vh=CFG.h,sw=0,sh=0;
+function resize(){
+  const w=window.innerWidth||document.documentElement.clientWidth||360;
+  const h=window.innerHeight||document.documentElement.clientHeight||640;
+  if(!w||!h)return;
+  sw=w;sh=h;
+  const r=Math.min(window.devicePixelRatio||1,CFG.dpr);
+  vh=CFG.h;vw=Math.max(360,Math.round((w/h)*vh));
+  cv.width=Math.round(vw*r);cv.height=Math.round(vh*r);
+  ctx.setTransform(r,0,0,r,0,0);
+  ctx.imageSmoothingEnabled=true;
+}
+window.addEventListener("resize",resize);resize();
+
+let state=0,overT=0,reason="",score=0,best=Number(Store.get("ijBest")),spd=CFG.baseSpd,clk=0,held=false,bufT=0,bgScroll=0;
+const P={x:120,y:240,vy:0,w:CFG.pw,h:CFG.ph,gnd:false,coy:0,holdT:0,jmp:false,sq:1};
+const isls=Array.from({length:12},(_,idx)=>({id:idx,on:false,x:0,y:0,w:0,h:CFG.islH}));
+const birds=Array.from({length:8},()=>({on:false,islId:-1,relX:0,x:0,y:0,w:CFG.bw,h:CFG.bh,dir:-1,phase:0}));
+const parts=Array.from({length:30},()=>({on:false,x:0,y:0,vx:0,vy:0,l:0,sz:5,c:"#fff"}));
+
+function dust(x,y,c){
+  for(let k=0;k<6;k++){
+    const p=parts.find(v=>!v.on);if(!p)break;
+    p.on=true;p.x=x+(Math.random()-.5)*22;p.y=y;
+    p.vx=-60-Math.random()*140;p.vy=-50-Math.random()*130;
+    p.l=.28+Math.random()*.18;p.sz=4+Math.random()*4;p.c=c;
+  }
+}
+
+function spawnIsl(prev){
+  const isl=isls.find(v=>!v.on);if(!isl)return;
+  const lng=Math.random()<CFG.longChance;
+  const w=lng?CFG.longMin+Math.random()*(CFG.longMax-CFG.longMin):CFG.islMin+Math.random()*(CFG.islMax-CFG.islMin);
+  const maxG=Math.max(CFG.minGap+45,spd*CFG.gapFac);
+  const gap=CFG.minGap+Math.random()*(maxG-CFG.minGap);
+  const y=Math.max(vh*CFG.minY,Math.min(vh*CFG.maxY,prev.y+CFG.stepUp+Math.random()*(CFG.stepDn-CFG.stepUp)));
+  isl.on=true;isl.x=prev.x+prev.w+gap;isl.y=Math.round(y);isl.w=Math.round(w);
+
+  if(lng&&Math.random()<CFG.birdChance){
+    const b=birds.find(v=>!v.on);
+    if(b){
+      b.on=true;b.islId=isl.id;
+      b.relX=isl.w*(.62+Math.random()*.22);
+      b.x=isl.x+b.relX;
+      b.y=isl.y-CFG.birdHover-b.h;
+      b.dir=-1;b.phase=Math.random()*6.28;
+    }
+  }
+}
+
+function reset(){
+  isls.forEach(v=>v.on=false);birds.forEach(v=>v.on=false);parts.forEach(v=>v.on=false);
+  score=0;spd=CFG.baseSpd;held=false;bufT=0;
+  const s=isls[0];s.on=true;s.x=Math.round(vw*.06);s.y=Math.round(vh*.64);s.w=Math.max(420,Math.round(vw*.72));
+  P.x=Math.round(vw*CFG.pxRatio);P.y=s.y-P.h;P.vy=0;P.gnd=true;P.coy=0;P.holdT=0;P.jmp=false;P.sq=1;
+  let r=s,guard=0;
+  while(r.x+r.w<vw*1.7&&guard++<10){spawnIsl(r);isls.forEach(v=>{if(v.on&&v.x>r.x)r=v})}
+}
+reset();
+
+function doJump(){
+  P.vy=CFG.jumpV;P.gnd=false;P.coy=0;P.jmp=true;P.holdT=CFG.maxHold;bufT=0;P.sq=1.18;
+  Snd.play(260,560,.11,"sine",.09);dust(P.x+P.w*.5,P.y+P.h,"#fef08a");
+}
+
+function down(){
+  Snd.init();
+  if(state===0){reset();state=1;doJump();return}
+  if(state===2){if(overT<=0){reset();state=1}return}
+  held=true;bufT=CFG.buf;
+}
+cv.addEventListener("pointerdown",e=>{e.preventDefault();down()});
+window.addEventListener("pointerup",()=>held=false);
+window.addEventListener("keydown",e=>{if(!e.repeat&&["Space","ArrowUp","KeyW","Digit2","Digit5"].includes(e.code)){e.preventDefault();down()}});
+window.addEventListener("keyup",e=>{if(["Space","ArrowUp","KeyW","Digit2","Digit5"].includes(e.code))held=false});
+sfxBtn.addEventListener("pointerdown",e=>{e.stopPropagation();Snd.init();Snd.off=!Snd.off;sfxBtn.textContent=Snd.off?"SFX: OFF":"SFX: ON"});
+
+function over(msg){
+  state=2;overT=.35;reason=msg;
+  const fs=Math.floor(score);if(fs>best){best=fs;Store.set("ijBest",best)}
+}
+
+function update(dt){
+  if(window.innerWidth!==sw||window.innerHeight!==sh){resize();if(state===0)reset()}
+  clk+=dt;
+  P.sq+=(1-P.sq)*Math.min(1,dt*14);
+  bgScroll+=spd*.14*dt;
+  parts.forEach(p=>{if(p.on){p.l-=dt;if(p.l<=0)p.on=false;else{p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=520*dt}}});
+
+  if(state===2){if(overT>0)overT-=dt;return}
+  if(state===0){P.x=Math.round(vw*CFG.pxRatio);return}
+
+  spd=Math.min(CFG.maxSpd,spd+CFG.ramp*dt);
+  score+=CFG.scoreRate*(spd/CFG.baseSpd)*dt;
+  P.x=Math.round(vw*CFG.pxRatio);
+  if(P.gnd)P.coy=CFG.coyote;else if(P.coy>0)P.coy-=dt;
+  if(bufT>0)bufT-=dt;
+  if(bufT>0&&(P.gnd||P.coy>0))doJump();
+
+  let g=CFG.grav;
+  if(P.jmp&&held&&P.vy<0&&P.holdT>0){g*=CFG.holdMult;P.holdT-=dt}else if(!held)P.holdT=0;
+  const pb=P.y+P.h;P.vy+=g*dt;P.y+=P.vy*dt;const nb=P.y+P.h;
+
+  const wg=P.gnd;P.gnd=false;let rm=null;
+  isls.forEach(isl=>{
+    if(!isl.on)return;
+    isl.x-=spd*dt;
+    if(isl.x+isl.w<-80){isl.on=false;return}
+    if(!rm||isl.x+isl.w>rm.x+rm.w)rm=isl;
+    if((P.x+P.w-10)>isl.x&&(P.x+10)<(isl.x+isl.w)&&P.vy>=0&&pb<=isl.y+16&&nb>=isl.y){
+      P.y=isl.y-P.h;P.vy=0;P.gnd=true;P.jmp=false;
+      if(!wg){P.sq=.84;Snd.play(150,90,.06,"triangle",.08);dust(P.x+P.w*.5,isl.y,"#4ade80")}
+    }
+  });
+  if(rm&&rm.x+rm.w<vw*1.5)spawnIsl(rm);
+
+  for(let i=0;i<birds.length;i++){
+    const b=birds[i];if(!b.on)continue;
+    const host=isls[b.islId];
+    if(!host||!host.on){b.on=false;continue}
+
+    b.relX+=b.dir*CFG.birdPatrolSpd*dt;
+    const minRel=Math.max(220,host.w*.36);
+    const maxRel=host.w-b.w-24;
+    if(b.relX<=minRel){b.relX=minRel;b.dir=1}
+    else if(b.relX>=maxRel){b.relX=maxRel;b.dir=-1}
+
+    b.x=host.x+b.relX;
+    b.y=host.y-CFG.birdHover-b.h+Math.sin(clk*7+b.phase)*5;
+
+    if(P.x+P.w-10>b.x+8&&P.x+10<b.x+b.w-8&&P.y+P.h-8>b.y+8&&P.y+8<b.y+b.h-8){
+      Snd.play(220,55,.28,"sawtooth",.12);dust(P.x+P.w*.5,P.y+P.h*.5,"#fb7185");over("HIT BY A BIRD!");return;
+    }
+  }
+  if(P.y>vh+40){Snd.play(320,70,.35,"triangle",.11);over("FELL INTO THE ABYSS!");return}
+}
+
+// =========================================================================
+// DRAW FUNCTIONS (Custom Sprites + Fallback)
+// =========================================================================
+function drawBackground(){
+  if(Sprites.bg){
+    const img=Sprites.bg;
+    const scale=vh/img.height;
+    const drawW=img.width*scale;
+    const cycle=drawW*2;
+    const off=bgScroll%cycle;
+    // Draw alternating mirrored tiles so background scrolls seamlessly forever
+    for(let x=-off;x<vw+drawW;x+=drawW){
+      const tileIdx=Math.floor((x+off+1)/drawW);
+      ctx.save();
+      if(tileIdx%2===1){
+        ctx.translate(x+drawW,0);
+        ctx.scale(-1,1);
+        ctx.drawImage(img,0,0,drawW,vh);
+      }else{
+        ctx.drawImage(img,x,0,drawW,vh);
+      }
+      ctx.restore();
+    }
+  }else{
+    const gr=ctx.createLinearGradient(0,0,0,vh);
+    gr.addColorStop(0,"#1e1b4b");gr.addColorStop(.55,"#3b2f63");gr.addColorStop(1,"#9a3412");
+    ctx.fillStyle=gr;ctx.fillRect(0,0,vw,vh);
+  }
+}
+
+function drawIsland(isl){
+  if(Sprites.island){
+    const img=Sprites.island;
+    // Offset top slightly (-10px) so grass blades stick above the walkable turf surface
+    const visualH=Math.max(isl.h,Math.min(145,isl.w*.34));
+    ctx.drawImage(img,isl.x-6,isl.y-10,isl.w+12,visualH);
+  }else{
+    ctx.fillStyle="#5c4033";ctx.fillRect(isl.x+10,isl.y+12,isl.w-20,isl.h-12);
+    ctx.fillStyle="#22c55e";ctx.beginPath();ctx.roundRect(isl.x,isl.y,isl.w,14,6);ctx.fill();
+  }
+}
+
+function drawBird(b){
+  const cx=b.x+b.w*.5,cy=b.y+b.h*.5;
+  const wingBob=Math.sin(clk*16+b.phase)*.08;
+  ctx.save();
+  ctx.translate(cx,cy);
+  if(b.dir>0)ctx.scale(-1,1); // Flip when patrolling right
+  ctx.scale(1,1+wingBob);
+  if(Sprites.bird){
+    ctx.drawImage(Sprites.bird,-b.w*.58,-b.h*.62,b.w*1.16,b.h*1.24);
+  }else{
+    ctx.fillStyle="#f43f5e";ctx.beginPath();ctx.ellipse(0,0,20,12,0,0,Math.PI*2);ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawPlayer(){
+  const cx=P.x+P.w*.5,by=P.y+P.h;
+  const runBob=P.gnd?Math.abs(Math.sin(clk*15))*4:0;
+  const tilt=P.gnd?Math.sin(clk*15)*.05:(P.vy<0?-.12:.1);
+
+  ctx.save();
+  ctx.translate(cx,by-runBob);
+  ctx.rotate(tilt);
+  ctx.scale(2-P.sq,P.sq);
+
+  if(Sprites.player){
+    // Draw slightly wider than hitbox so flowing scarf & stride look natural
+    const drawW=P.w*1.45,drawH=P.h*1.18;
+    ctx.drawImage(Sprites.player,-drawW*.48,-drawH+4,drawW,drawH);
+  }else{
+    ctx.fillStyle="#38bdf8";ctx.fillRect(-14,-48,28,48);
+  }
+  ctx.restore();
+}
+
+function draw(){
+  drawBackground();
+  isls.forEach(isl=>{if(isl.on)drawIsland(isl)});
+  birds.forEach(b=>{if(b.on)drawBird(b)});
+  drawPlayer();
+
+  parts.forEach(p=>{
+    if(p.on){
+      ctx.fillStyle=p.c;
+      ctx.beginPath();ctx.arc(p.x,p.y,p.sz*.5,0,Math.PI*2);ctx.fill();
+    }
+  });
+
+  // HUD with subtle drop shadow so it stays readable over bright sunset clouds
+  ctx.textAlign="left";ctx.textBaseline="top";
+  ctx.shadowColor="rgba(15,23,42,0.75)";ctx.shadowBlur=6;ctx.shadowOffsetY=2;
+  ctx.fillStyle="#f8fafc";ctx.font="700 28px sans-serif";
+  ctx.fillText("SCORE  "+Math.floor(score),22,20);
+  ctx.fillStyle="#fde047";ctx.font="600 20px sans-serif";
+  ctx.fillText("BEST   "+best,22,54);
+  ctx.shadowBlur=0;ctx.shadowOffsetY=0;
+
+  if(state===0){
+    ctx.fillStyle="rgba(15,23,42,0.68)";ctx.fillRect(0,0,vw,vh);
+    ctx.textAlign="center";
+    ctx.fillStyle="#fde047";ctx.font="800 42px sans-serif";
+    ctx.fillText("ISLAND JUMPER",vw/2,vh*.34);
+    ctx.fillStyle="#f8fafc";ctx.font="500 20px sans-serif";
+    ctx.fillText("Tap to jump • Hold for high jump",vw/2,vh*.44);
+    if(Math.floor(clk*2.4)%2===0){
+      ctx.fillStyle="#4ade80";ctx.font="700 24px sans-serif";
+      ctx.fillText("TAP ANYWHERE TO START",vw/2,vh*.60);
+    }
+  }else if(state===2){
+    ctx.fillStyle="rgba(15,23,42,0.74)";ctx.fillRect(0,0,vw,vh);
+    ctx.textAlign="center";
+    ctx.fillStyle="#fb7185";ctx.font="800 44px sans-serif";
+    ctx.fillText("GAME OVER",vw/2,vh*.29);
+    ctx.fillStyle="#f8fafc";ctx.font="600 21px sans-serif";
+    ctx.fillText(reason,vw/2,vh*.39);
+    ctx.fillStyle="#fde047";ctx.font="700 26px sans-serif";
+    ctx.fillText("SCORE: "+Math.floor(score)+"   •   BEST: "+best,vw/2,vh*.50);
+    if(overT<=0){
+      ctx.fillStyle="#4ade80";ctx.font="700 24px sans-serif";
+      ctx.fillText("TAP TO RETRY",vw/2,vh*.65);
+    }
+  }
+}
+
+let lt=performance.now();
+function loop(now){const dt=Math.min(.05,(now-lt)/1000);lt=now;update(dt);draw();requestAnimationFrame(loop)}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
